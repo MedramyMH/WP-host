@@ -1,7 +1,8 @@
 import os
 import shutil
-import subprocess
-from flask import Flask, request, render_template_string, redirect, url_for
+import io
+import zipfile
+from flask import Flask, request, render_template_string, redirect, url_for, send_file
 from core.sqlite_setup import SQLiteManager
 from core.utils import print_info, print_success
 
@@ -15,7 +16,7 @@ PROJECTS_DIR = os.path.join(BASE_DIR, 'projects')
 # Ensure projects directory exists
 os.makedirs(PROJECTS_DIR, exist_ok=True)
 
-# HTML Template for the simple UI
+# HTML Template with Download Button
 HTML_TEMPLATE = """
 <!doctype html>
 <html lang="en">
@@ -24,20 +25,32 @@ HTML_TEMPLATE = """
     <title>WP Cloud Builder</title>
     <style>
         body { font-family: sans-serif; max-width: 800px; margin: 50px auto; line-height: 1.6; }
-        input[type="text"] { padding: 10px; width: 300px; }
+        input[type="text"] { padding: 10px; width: 300px; border: 1px solid #ccc; }
         input[type="submit"] { padding: 10px 20px; background: #0073aa; color: white; border: none; cursor: pointer; }
-        .success { color: green; }
-        .error { color: red; }
-        .project-list { margin-top: 20px; }
-        .project-item { padding: 10px; background: #f9f9f9; margin-bottom: 5px; border-left: 4px solid #0073aa; }
+        .success { color: green; padding: 10px; background: #e7f7e7; border-left: 5px solid green; }
+        .error { color: red; padding: 10px; background: #f7e7e7; border-left: 5px solid red; }
+        .project-list { margin-top: 30px; }
+        .project-item { 
+            padding: 15px; 
+            background: #fff; 
+            margin-bottom: 10px; 
+            border: 1px solid #ddd; 
+            border-radius: 5px; 
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .project-name { font-weight: bold; font-size: 1.1em; }
+        .btn { text-decoration: none; padding: 8px 15px; background: #0073aa; color: white; border-radius: 3px; }
+        .btn:hover { background: #005177; }
     </style>
 </head>
 <body>
-    <h1>WordPress Cloud Builder</h1>
-    <p>Create a new portable WordPress site from the core source.</p>
+    <h1>☁️ WordPress Cloud Builder</h1>
+    <p>Create a portable WordPress project. Download it and run locally.</p>
     
     {% if message %}
-        <p class="{{ message_type }}">{{ message }}</p>
+        <div class="{{ message_type }}">{{ message }}</div>
     {% endif %}
 
     <form method="POST">
@@ -46,11 +59,16 @@ HTML_TEMPLATE = """
     </form>
 
     <div class="project-list">
-        <h3>Active Projects:</h3>
+        <h3>Generated Projects:</h3>
+        {% if not projects %}
+            <p>No projects created yet.</p>
+        {% endif %}
         {% for project in projects %}
         <div class="project-item">
-            <strong>{{ project.name }}</strong> - 
-            <a href="/site/{{ project.name }}" target="_blank">Open Site</a>
+            <span class="project-name">{{ project.name }}</span>
+            <div>
+                <a href="/download/{{ project.name }}" class="btn">⬇️ Download Zip</a>
+            </div>
         </div>
         {% endfor %}
     </div>
@@ -77,8 +95,8 @@ def index():
                 message_type = "error"
             else:
                 try:
-                    # 1. Copy Original WordPress to new folder
-                    print_info(f"Copying WordPress to {target_path}...")
+                    # 1. Copy Original WordPress
+                    print_info(f"Creating project {project_name}...")
                     shutil.copytree(ORIGINAL_WP, target_path)
                     
                     # 2. Setup SQLite
@@ -92,7 +110,7 @@ def index():
                         os.remove(config_dst)
                     shutil.copy(config_src, config_dst)
                     
-                    message = f"Project '{project_name}' created successfully!"
+                    message = f"Project '{project_name}' created! Click Download to get it."
                     message_type = "success"
                 except Exception as e:
                     message = f"Error: {str(e)}"
@@ -107,25 +125,35 @@ def index():
 
     return render_template_string(HTML_TEMPLATE, projects=projects, message=message, message_type=message_type)
 
-# Route to serve the actual WordPress site
-@app.route("/site/<project_name>/")
-@app.route("/site/<project_name>/<path:subpath>")
-def serve_project(project_name, subpath=""):
-    # This is a proxy to the PHP built-in server running inside the container
-    # For production on Railway, it's better to use a proper WSGI server or Nginx,
-    # but for a simple tool, we can spawn a PHP process or handle it simply.
+@app.route("/download/<project_name>")
+def download_project(project_name):
+    project_path = os.path.join(PROJECTS_DIR, project_name)
     
-    # NOTE: Serving PHP dynamically via Flask is slow and complex.
-    # The recommended way on Railway is to spin up separate containers per project (advanced).
-    # However, for this tool, we will assume the user runs the PHP server manually or we just link the path.
+    if not os.path.exists(project_path):
+        return "Project not found", 404
+
+    # Create ZIP in memory
+    memory_file = io.BytesIO()
     
-    # SIMPLIFIED APPROACH:
-    # We will just return a link to the port if we were running multiple ports.
-    # Since Railway only gives ONE port (443), we cannot run 10 PHP servers easily on 1 container.
+    # We need to ignore the 'database' temporary files if they are large, 
+    # but for a new project, it's fine.
+    with zipfile.ZipFile(memory_file, 'w', zipfile.ZIP_DEFLATED) as zf:
+        for root, dirs, files in os.walk(project_path):
+            for file in files:
+                file_path = os.path.join(root, file)
+                # Calculate archive name (relative path inside zip)
+                arcname = os.path.relpath(file_path, project_path)
+                zf.write(file_path, arcname)
     
-    return f"<h3>Project {project_name} Files are Ready.</h3><p>This path is for demonstration. To serve dynamic PHP sites on Railway, you would typically need a wildcard domain setup or a dedicated container per site.</p>"
+    memory_file.seek(0)
+    
+    return send_file(
+        memory_file, 
+        download_name=f"{project_name}.zip", 
+        as_attachment=True,
+        mimetype='application/zip'
+    )
 
 if __name__ == "__main__":
-    # Railway provides the PORT environment variable
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port)
